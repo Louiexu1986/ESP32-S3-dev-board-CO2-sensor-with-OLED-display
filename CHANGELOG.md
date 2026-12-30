@@ -118,7 +118,7 @@
 | 版本号 | `v1.0.0`（Semantic Versioning） |
 | 发布日期 | 2026-12-31 |
 | 标签（Tag） | [`v1.0.0`](https://github.com/Louiexu1986/ESP32-S3-dev-board-CO2-sensor-with-OLED-display/releases/tag/v1.0.0) |
-| 提交（Commit） | `v1.0.0` 标签指向 `main` 分支上的发布提交（见 Releases 页面或 `git rev-parse v1.0.0`） |
+| 提交（Commit） | [`810845b`](https://github.com/Louiexu1986/ESP32-S3-dev-board-CO2-sensor-with-OLED-display/commit/810845b)（`v1.0.0` 标签指向的初始发布提交） |
 | 仓库（Repository） | [Louiexu1986/ESP32-S3-dev-board-CO2-sensor-with-OLED-display](https://github.com/Louiexu1986/ESP32-S3-dev-board-CO2-sensor-with-OLED-display) |
 | 对比链接 | [v1.0.0 初始版本](https://github.com/Louiexu1986/ESP32-S3-dev-board-CO2-sensor-with-OLED-display/releases/tag/v1.0.0) |
 | 发布说明 | [docs/RELEASE_NOTES_v1.0.0.md](docs/RELEASE_NOTES_v1.0.0.md) |

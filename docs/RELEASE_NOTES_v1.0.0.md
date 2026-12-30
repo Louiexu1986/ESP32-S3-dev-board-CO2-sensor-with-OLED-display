@@ -88,6 +88,7 @@ v1.0.0 是项目的首个正式发布版本，整合 2026-12-27 至 2026-12-31 �
 |---|---|
 | 版本 | `v1.0.0` |
 | 标签 | [`v1.0.0`](../../releases/tag/v1.0.0) |
+| 提交 | [`810845b`](https://github.com/Louiexu1986/ESP32-S3-dev-board-CO2-sensor-with-OLED-display/commit/810845b) |
 | 分支 | `main` |
 | 发布日期 | 2026-12-31 |
 | 仓库 | [Louiexu1986/ESP32-S3-dev-board-CO2-sensor-with-OLED-display](https://github.com/Louiexu1986/ESP32-S3-dev-board-CO2-sensor-with-OLED-display) |
