@@ -1,0 +1,534 @@
+# =============================================================================
+# ESP32-S3 + Sensirion SCD40（CO2 / 温度 / 湿度）+ 0.96" SSD1306 128x64 OLED
+# 目标硬件：你好小智 V1.0 PCB（ESP32-S3-DevKitC-1 N16R8：16MB Flash / 8MB PSRAM）
+#   - OLED ：SSD1306 128x64，I2C 0x3C，SDA=GPIO41，SCL=GPIO42，3.3V 供电
+#   - SCD40：I2C 0x62，与 OLED 共用同一条 I2C 总线，3.3V 供电
+#   - 按键 ：音量+ = GPIO40（显示开/关）；音量- = GPIO39（第一行切换显示 SSID/IP/dBm）
+# 校验环境：ESPHome 2026.11.3（ESP-IDF 5.5.x）
+# =============================================================================
+
+substitutions:
+  device_name: scd40-oled
+  friendly_name: "SCD40 环境监测"
+
+  # ---- 可替换占位：引脚 / I2C 地址（换用其他 ESP32-S3 板时只改这里）----
+  i2c_sda: GPIO41            # 你好小智 V1.0：OLED 与 SCD40 共用
+  i2c_scl: GPIO42
+  scd4x_address: "0x62"      # SCD40/SCD41 固定 7 位地址
+  oled_address: "0x3C"       # 0.96" OLED 常见地址（若屏无反应可试 0x3D）
+  rgb_led_pin: GPIO48        # 板载 WS2812 RGB 状态灯（ESP32-S3-DevKitC-1：GPIO48）
+  # ---- RGB 状态灯呼吸默认参数（可在 HA 的「数字」实体中运行时调整，无需重编译）----
+  # 这三项仅作为首次上电 / 未保存过调整值时的默认值；HA 调整后会写入 Flash 持久保存
+  led_breath_period_ms: 4000 # 完整呼吸周期（ms）：渐亮 2s + 渐暗 2s
+  led_breath_min_percent: 5  # 呼吸最低亮度（%）；不要设为 0，0 会被 light 当作关闭
+  led_breath_max_percent: 100 # 呼吸最高亮度（%）
+  led_breath_update_interval: 20ms # 亮度刷新周期（50Hz）；改大更省 CPU，改小过渡更细
+
+  # ---- 按键（按下接地，低电平有效）----
+  key_volume_up_pin: GPIO40  # 音量+：显示开 / 关
+  key_volume_down_pin: GPIO39 # 音量-：第一行切换 网络信息 / 日期时间
+
+  # ---- 采样与刷新周期 ----
+  scd4x_update_interval: 10s # 传感器向 HA 上报周期（SCD40 内部每 5s 测量一次）
+  # 200ms 刷新用于第一行网络信息滚动（20px/s，约 4px/帧）；常规界面仅秒数变化
+  display_update_interval: 200ms
+
+esphome:
+  name: ${device_name}
+  friendly_name: ${friendly_name}
+
+esp32:
+  board: esp32-s3-devkitc-1
+  flash_size: 16MB
+  framework:
+    type: esp-idf
+
+# 本板使用原生 USB-Serial/JTAG 口（/dev/cu.usbmodem*），必须显式指定才能看到日志
+logger:
+  hardware_uart: USB_SERIAL_JTAG
+  level: INFO
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:                        # Wi-Fi 失联 / 未配置时的兜底热点
+    ssid: "${device_name}-fallback"
+    password: !secret ap_password
+
+captive_portal:
+
+# ---------------- 时间：SNTP，日期 + 24 小时时钟 ----------------
+time:
+  - platform: sntp
+    id: sntp_time
+    timezone: Asia/Shanghai
+    servers:
+      - ntp.aliyun.com
+      - time.apple.com
+
+# ---------------- 全局状态 ----------------
+globals:
+  - id: display_on
+    type: bool
+    initial_value: 'true'    # 显示屏总开关（音量+ 切换）
+  - id: show_net_info
+    type: bool
+    initial_value: 'false'   # 第一行：false=日期/时间/竖条，true=SSID/IP/dBm（音量- 切换）
+
+# ---------------- Wi-Fi 信息（SSID / IP，仅在音量- 切换时显示于第一行） ----------------
+text_sensor:
+  - platform: wifi_info
+    ssid:
+      id: wifi_ssid
+      name: "WiFi SSID"
+      icon: "mdi:wifi"
+    ip_address:
+      id: wifi_ip
+      name: "WiFi IP"
+      icon: "mdi:ip-network"
+
+# ---------------- I2C：OLED 与 SCD40 共用 ----------------
+i2c:
+  id: bus_a
+  sda: ${i2c_sda}
+  scl: ${i2c_scl}
+  frequency: 100kHz          # SCD4x 支持到 400kHz；100kHz 对杜邦线更稳
+  scan: true                 # 启动日志应同时看到 0x3C(OLED) 与 0x62(SCD40)
+
+# ---------------- 传感器：SCD40 + Wi-Fi 信号 ----------------
+sensor:
+  - platform: scd4x
+    id: scd40
+    i2c_id: bus_a
+    address: ${scd4x_address}
+    measurement_mode: periodic   # 传感器每 5s 完成一次 CO2/温度测量
+    update_interval: ${scd4x_update_interval}
+    temperature_offset: 0.0      # 自热补偿（从读数中扣除），按参考温度计实测修正
+    altitude_compensation: 600m  # 海拔补偿（米）；0m = 标准大气压 1013 mbar，高海拔填实际值如 1200m
+    automatic_self_calibration: false   # 需每周接触新鲜空气；密闭环境可改 false 后做强制校准
+    co2:
+      id: co2_ppm
+      name: "CO2 浓度"
+      accuracy_decimals: 0
+      icon: "mdi:molecule-co2"
+      on_value:
+        - script.execute: update_rgb_led   # CO2 更新后按浓度分级刷新 RGB 状态灯
+    temperature:
+      id: temp_c
+      name: "Temp 温度"
+      accuracy_decimals: 1
+      icon: "mdi:thermometer"
+    humidity:
+      id: humidity_rh
+      name: "Hum 湿度"
+      accuracy_decimals: 1
+      icon: "mdi:water-percent"
+  - platform: wifi_signal
+    id: wifi_rssi
+    name: "WiFi 信号强度"
+    update_interval: 60s
+    accuracy_decimals: 0
+    icon: "mdi:wifi"
+
+# ---------------- 按键 ----------------
+# 音量+ (GPIO40)：显示开 / 关（SSD1306 0xAF / 0xAE）
+# 音量- (GPIO39)：第一行在「日期/时间/竖条」与「SSID / IP / dBm」之间切换
+binary_sensor:
+  - platform: gpio
+    id: key_volume_up
+    name: "VolUp Display Switch"
+    pin:
+      number: ${key_volume_up_pin}
+      mode:
+        input: true
+        pullup: true
+      inverted: true
+    filters:
+      - delayed_on: 20ms
+      - delayed_off: 20ms
+    on_press:
+      - script.execute: toggle_display
+  - platform: gpio
+    id: key_volume_down
+    name: "VolDown Net Info"
+    pin:
+      number: ${key_volume_down_pin}
+      mode:
+        input: true
+        pullup: true
+      inverted: true
+    filters:
+      - delayed_on: 20ms
+      - delayed_off: 20ms
+    on_press:
+      - lambda: |-
+          id(show_net_info) = !id(show_net_info);
+          if (id(display_on)) {
+            id(oled).update();   // 立即刷新第一行
+          }
+
+script:
+  - id: toggle_display
+    mode: single
+    then:
+      - lambda: |-
+          id(display_on) = !id(display_on);
+          if (id(display_on)) {
+            id(oled).turn_on();
+            id(oled).update();   // 立即重绘当前内容
+          } else {
+            id(oled).turn_off();
+          }
+      - script.execute: update_rgb_led   # RGB 状态灯与 OLED 开关同步
+
+  # RGB 状态灯联动：OLED 亮屏时按 CO2 分级显示；OLED 关屏或无有效读数时熄灭
+  #   CO2 < 1000 ppm            → 绿色 0x00FF00
+  #   1000 <= CO2 <= 1500 ppm   → 橙色 0xFFA500（含边界）
+  #   CO2 > 1500 ppm            → 红色 0xFF0000
+  - id: update_rgb_led
+    mode: restart
+    then:
+      - if:
+          condition:
+            lambda: |-
+              if (!id(display_on) || !id(co2_ppm).has_state()) {
+                return false;
+              }
+              float v = id(co2_ppm).state;
+              return v == v;   // 过滤 NaN
+          then:
+            - if:
+                condition:
+                  lambda: |-
+                    return (int) (id(co2_ppm).state + 0.5f) < 1000;
+                then:
+                  - light.turn_on:
+                      id: status_led
+                      color: 0x00FF00
+                else:
+                  - if:
+                      condition:
+                        lambda: |-
+                          return (int) (id(co2_ppm).state + 0.5f) <= 1500;
+                      then:
+                        - light.turn_on:
+                            id: status_led
+                            color: 0xFFA500
+                      else:
+                        - light.turn_on:
+                            id: status_led
+                            color: 0xFF0000
+          else:
+            - light.turn_off: status_led
+
+# ---------------- RGB 状态灯呼吸效果（50Hz 亮度更新） ----------------
+# 在 display_on 且 CO2 有效时，每 20ms 按余弦曲线更新 brightness（50Hz）：
+#   亮度范围 [led_breath_min, led_breath_max]，周期 led_breath_period（ms），颜色保持不变。
+#   默认周期 4000ms 下每周期 200 个亮度台阶，单步变化 < 0.4% 量程，过渡平滑。
+# 三个参数来自下方 number 实体，可在 HA 中实时调整；未就绪时回退到 substitutions 默认值。
+# 条件不满足（OLED 关屏 / 无有效 CO2）时不执行；LED 由 update_rgb_led 负责熄灭。
+# 亮度由 millis() 绝对时间计算，偶发调度延迟只会短暂重复同一亮度，不会累积相位误差或跳变。
+interval:
+  - interval: ${led_breath_update_interval}
+    then:
+      - if:
+          condition:
+            lambda: |-
+              if (!id(display_on) || !id(co2_ppm).has_state()) {
+                return false;
+              }
+              float v = id(co2_ppm).state;
+              return v == v;   // 过滤 NaN
+          then:
+            - light.turn_on:
+                id: status_led
+                brightness: !lambda |-
+                  // ---- 读取可调参数（HA number 实体），未就绪时回退到默认值 ----
+                  uint32_t period_ms = ${led_breath_period_ms}U;
+                  float min_b = ${led_breath_min_percent} / 100.0f;
+                  float max_b = ${led_breath_max_percent} / 100.0f;
+                  if (id(led_breath_period).has_state()) {
+                    period_ms = (uint32_t) id(led_breath_period).state;
+                  }
+                  if (id(led_breath_min).has_state()) {
+                    min_b = id(led_breath_min).state / 100.0f;
+                  }
+                  if (id(led_breath_max).has_state()) {
+                    max_b = id(led_breath_max).state / 100.0f;
+                  }
+                  // 防御性钳位：周期不短于 200ms；最低亮度不低于 1%（0% 会被 light 判为关闭）
+                  if (period_ms < 200U) {
+                    period_ms = 200U;
+                  }
+                  if (min_b < 0.01f) {
+                    min_b = 0.01f;
+                  }
+                  if (max_b < min_b) {
+                    max_b = min_b;
+                  }
+                  // 先对周期取模再转 float，避免长时间运行后浮点精度损失
+                  float phase = (float) (millis() % period_ms) / (float) period_ms;
+                  // 余弦缓入缓出：0 → 1 → 0，避免线性三角波在拐点处的突变
+                  float wave = 0.5f - 0.5f * cosf(2.0f * 3.14159265f * phase);
+                  return min_b + (max_b - min_b) * wave;
+
+# ---------------- RGB 呼吸参数（HA 可调 number 实体） ----------------
+# 刷入后 HA 设备「SCD40 环境监测」下自动出现三个数字实体，可在仪表盘 / 设备页实时拖动调整：
+#   - LED Breath Period 呼吸周期（ms）：默认 4000，范围 500–20000，步进 100
+#   - LED Breath Min 最低亮度（%）：默认 5，范围 1–100，步进 1
+#   - LED Breath Max 最高亮度（%）：默认 100，范围 1–100，步进 1
+# 注：名称必须带可区分的 ASCII 片段（Period / Min / Max），否则 ESPHome 归一化中文名后会互相冲突。
+# restore_value: true —— 调整后的值写入 Flash，重启后保持；首次上电用 substitutions 默认值。
+# 修改连接逻辑：interval lambda 每 20ms（50Hz）读取这三个实体的当前值，改动即时生效，无需重编译。
+number:
+  - platform: template
+    id: led_breath_period
+    name: "LED Breath Period 呼吸周期"
+    icon: "mdi:timer-sand"
+    unit_of_measurement: "ms"
+    min_value: 500
+    max_value: 20000
+    step: 100
+    initial_value: ${led_breath_period_ms}
+    optimistic: true
+    restore_value: true
+  - platform: template
+    id: led_breath_min
+    name: "LED Breath Min 最低亮度"
+    icon: "mdi:brightness-4"
+    unit_of_measurement: "%"
+    min_value: 1
+    max_value: 100
+    step: 1
+    initial_value: ${led_breath_min_percent}
+    optimistic: true
+    restore_value: true
+  - platform: template
+    id: led_breath_max
+    name: "LED Breath Max 最高亮度"
+    icon: "mdi:brightness-7"
+    unit_of_measurement: "%"
+    min_value: 1
+    max_value: 100
+    step: 1
+    initial_value: ${led_breath_max_percent}
+    optimistic: true
+    restore_value: true
+
+# ---------------- Home Assistant 显示开关（与音量+ 共用 display_on 状态） ----------------
+# 在 HA 中显示为 switch 实体（设备「SCD40 环境监测」下的一个开关），ON=亮屏 / OFF=关屏。
+# restore_mode: DISABLED —— 不在启动阶段自动调用 oled 动作，避免早于显示屏初始化；
+# 上电默认状态由 globals.display_on=true 决定（ON），状态由 lambda 实时读取 display_on。
+switch:
+  - platform: template
+    id: oled_display_switch
+    name: "OLED 显示开关"
+    icon: "mdi:monitor"
+    restore_mode: DISABLED
+    optimistic: false
+    lambda: |-
+      return id(display_on);
+    turn_on_action:
+      - lambda: |-
+          id(display_on) = true;
+          id(oled).turn_on();    // SSD1306 0xAF
+          id(oled).update();     // 立即重绘当前内容（日期/时间/信号或网络信息）
+      - script.execute: update_rgb_led
+    turn_off_action:
+      - lambda: |-
+          id(display_on) = false;
+          id(oled).turn_off();   // SSD1306 0xAE（硬件关屏，采集与 HA 上报继续运行）
+      - script.execute: update_rgb_led
+
+# ---------------- RGB 状态灯：板载 WS2812（GRB，1 颗，GPIO48） ----------------
+# 设为 internal，不单独暴露为 HA 实体，避免与 CO2/OLED 自动联动逻辑冲突；
+# 由 update_rgb_led 脚本统一控制颜色与亮灭。
+light:
+  - platform: esp32_rmt_led_strip
+    id: status_led
+    internal: true
+    pin: ${rgb_led_pin}
+    num_leds: 1
+    chipset: WS2812
+    channel_colors: GRB
+    default_transition_length: 0s   # 颜色状态即时切换，无渐变延迟
+
+# ---------------- 字体 ----------------
+# font_datetime   ：第一行日期/时间 11px（含 / : -）
+# font_net        ：第一行网络信息 12px（覆盖可打印 ASCII，适配任意 SSID）
+# font_co2        ：CO2 主数值 18px
+# font_label      ：中文标签「温度」「湿度」10px
+# font_value      ：温湿度数值 15px（极端宽度自动降级到 13px）
+font:
+  - file: "fonts/arial-bold.ttf"
+    id: font_datetime
+    size: 11
+    glyphs: " 0123456789:/-"
+  - file: "fonts/arial-bold.ttf"
+    id: font_net
+    size: 12
+    glyphs: " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+  - file: "fonts/arial-bold.ttf"
+    id: font_co2
+    size: 18
+    glyphs: " 0123456789-COpm"
+  - file: "fonts/arial-unicode.ttf"
+    id: font_label
+    size: 10
+    glyphs: " 温度湿"
+  - file: "fonts/arial-bold.ttf"
+    id: font_value
+    size: 15
+    glyphs: " 0123456789.:-°C%"
+  - file: "fonts/arial-bold.ttf"
+    id: font_value_small
+    size: 13
+    glyphs: " 0123456789.:-°C%"
+
+# ---------------- 显示：SSD1306 128x64 ----------------
+# 默认界面（三行，y 坐标 1 / 18 / 40）：
+#   2026/12/30   23:58:57  ▂▄▆█   ← 第一行：日期 yyyy/mm/dd + 时间 hh:mm:ss + 信号竖条
+#          CO2 586ppm             ← 第二行：CO2 居中大字（18px 粗体）
+#   温度24.6°C    湿度45%         ← 第三行：10px 中文标签 + 15px 大号数值
+# 按音量- 后第一行切换为：
+#   SSID: TP-LINK_louie  IP: 192.168.1.23  -58dBm   ← 超宽时自动横向滚动（20px/s）
+# 再按一次恢复日期/时间/竖条显示。
+display:
+  - platform: ssd1306_i2c
+    id: oled
+    model: "SSD1306 128x64"
+    address: ${oled_address}
+    rotation: 0°
+    contrast: 100%
+    update_interval: ${display_update_interval}
+    lambda: |-
+      it.fill(COLOR_OFF);
+      if (!id(display_on)) {
+        return;
+      }
+
+      // ================= 第一行（y=0..13） =================
+      if (id(show_net_info)) {
+        // ---- 网络信息：SSID / IP / 信号 dBm；放不下时横向滚动 ----
+        std::string ssid = (id(wifi_ssid).has_state() && !id(wifi_ssid).state.empty())
+                               ? id(wifi_ssid).state : std::string("--");
+        std::string ip = (id(wifi_ip).has_state() && !id(wifi_ip).state.empty())
+                             ? id(wifi_ip).state : std::string("--");
+        char rssi_buf[16];
+        if (id(wifi_rssi).has_state()) {
+          snprintf(rssi_buf, sizeof(rssi_buf), "%.0fdBm", id(wifi_rssi).state);
+        } else {
+          snprintf(rssi_buf, sizeof(rssi_buf), "--dBm");
+        }
+        std::string net_text = "SSID: " + ssid + "  IP: " + ip + "  " + rssi_buf;
+
+        int nw = 0, nxo = 0, nbl = 0, nh = 0;
+        id(font_net)->measure(net_text.c_str(), &nw, &nxo, &nbl, &nh);
+        int nx = 1;
+        if (nw > 126) {
+          // 20px/s（1px/50ms），滚动到尾后留 24px 空白再循环，约 4px/帧
+          int span = nw - 126 + 24;
+          int phase = (int) ((millis() / 50U) % static_cast<uint32_t>(span));
+          nx = 1 - phase;
+        }
+        it.print(nx, 1, id(font_net), COLOR_ON, TextAlign::TOP_LEFT, net_text.c_str());
+      } else {
+        // ---- 日期（yyyy/mm/dd，左）+ 时间（hh:mm:ss）+ 右侧 Wi-Fi 信号竖条 ----
+        auto now = id(sntp_time).now();
+        if (now.is_valid()) {
+          it.printf(1, 1, id(font_datetime), COLOR_ON, TextAlign::TOP_LEFT,
+                    "%04d/%02d/%02d", now.year, now.month, now.day_of_month);
+          it.printf(108, 1, id(font_datetime), COLOR_ON, TextAlign::TOP_RIGHT,
+                    "%02d:%02d:%02d", now.hour, now.minute, now.second);
+        } else {
+          it.print(1, 1, id(font_datetime), COLOR_ON, TextAlign::TOP_LEFT, "----/--/--");
+          it.print(108, 1, id(font_datetime), COLOR_ON, TextAlign::TOP_RIGHT, "--:--:--");
+        }
+
+        // RSSI → 竖条根数：>= -55 → 4；>= -67 → 3；>= -78 → 2；已连接但更弱 → 1
+        int bars = 0;
+        if (id(wifi_rssi).has_state()) {
+          float rssi = id(wifi_rssi).state;
+          if (rssi == rssi) {            // 过滤 NaN
+            if (rssi >= -55.0f) {
+              bars = 4;
+            } else if (rssi >= -67.0f) {
+              bars = 3;
+            } else if (rssi >= -78.0f) {
+              bars = 2;
+            } else {
+              bars = 1;
+            }
+          }
+        }
+        // 固定 4 格槽位（总宽 15px，右边缘 x=126），竖条右对齐；只画当前等级对应根数
+        static const int heights[4] = {3, 6, 9, 11};
+        const int bw = 3;
+        const int gap = 1;
+        if (bars > 0) {
+          int total_w = bars * bw + (bars - 1) * gap;
+          int x0 = 127 - total_w;        // 右边缘留 1px
+          for (int i = 0; i < bars; i++) {
+            int h = heights[i];
+            it.filled_rectangle(x0 + i * (bw + gap), 14 - h, bw, h, COLOR_ON);   // 底边 y=13
+          }
+        }
+      }
+
+      // ================= 第二行：CO2（居中大字，y=18） =================
+      if (id(co2_ppm).has_state()) {
+        it.printf(64, 18, id(font_co2), COLOR_ON, TextAlign::TOP_CENTER,
+                  "CO2 %dppm", (int) (id(co2_ppm).state + 0.5f));
+      } else {
+        it.print(64, 18, id(font_co2), COLOR_ON, TextAlign::TOP_CENTER, "CO2 --ppm");
+      }
+
+      // ================= 第三行：温度 / 湿度（小标签 + 大数字，y=40） =================
+      char temp_buf[24];
+      char hum_buf[16];
+      if (id(temp_c).has_state()) {
+        snprintf(temp_buf, sizeof(temp_buf), "%.1f°C", id(temp_c).state);
+      } else {
+        snprintf(temp_buf, sizeof(temp_buf), "--.-°C");
+      }
+      if (id(humidity_rh).has_state()) {
+        snprintf(hum_buf, sizeof(hum_buf), "%.0f%%", id(humidity_rh).state);
+      } else {
+        snprintf(hum_buf, sizeof(hum_buf), "--%%");
+      }
+
+      // 先按 15px 测量；放不下（如负温度 + 100% 湿度）时自动降级到 13px
+      const int lv_gap = 3;
+      int ltw = 0, lhw = 0, vtw = 0, vhw = 0, xo = 0, bl = 0, fh = 0;
+      id(font_label)->measure("温度", &ltw, &xo, &bl, &fh);
+      id(font_label)->measure("湿度", &lhw, &xo, &bl, &fh);
+      id(font_value)->measure(temp_buf, &vtw, &xo, &bl, &fh);
+      id(font_value)->measure(hum_buf, &vhw, &xo, &bl, &fh);
+      auto *val_font = id(font_value);
+      if ((ltw + lv_gap + vtw) + (lhw + lv_gap + vhw) > 125) {
+        val_font = id(font_value_small);
+        id(font_value_small)->measure(temp_buf, &vtw, &xo, &bl, &fh);
+        id(font_value_small)->measure(hum_buf, &vhw, &xo, &bl, &fh);
+      }
+
+      const int y_val = 40;
+      // 标签与数值基线对齐
+      int y_label = y_val + val_font->get_baseline() - id(font_label)->get_baseline();
+
+      // 左：温度 + 数值（左对齐 x=1）
+      it.print(1, y_label, id(font_label), COLOR_ON, TextAlign::TOP_LEFT, "温度");
+      it.print(1 + ltw + lv_gap, y_val, val_font, COLOR_ON, TextAlign::TOP_LEFT, temp_buf);
+
+      // 右：湿度 + 数值（右对齐到 x=127）
+      int hum_val_x = 127 - vhw;
+      int hum_label_x = hum_val_x - lv_gap - lhw;
+      it.print(hum_label_x, y_label, id(font_label), COLOR_ON, TextAlign::TOP_LEFT, "湿度");
+      it.print(hum_val_x, y_val, val_font, COLOR_ON, TextAlign::TOP_LEFT, hum_buf);
